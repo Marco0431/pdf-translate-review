@@ -21,9 +21,8 @@ check_all_html.py — 自包含 HTML 全量复查：编号重叠 + 图片 + 渲�
 import argparse
 import os
 import re
-import subprocess
 import sys
-import tempfile
+from html_probe import collect, find_browser, run_probe
 
 # Windows 控制台默认 GBK，强制 UTF-8 输出避免 UnicodeEncodeError
 try:
@@ -32,9 +31,8 @@ try:
 except Exception:
     pass
 
-SCRIPT = """
-<div id="probe"></div>
-<div id="result">pending</div>
+SCRIPT = r"""
+<output id="pdf-review-probe-result">pending</output>
 <script>
 window.addEventListener('load', function () {
   // 与 fix_wide.py 注入脚本相同的逻辑：先按需缩小超宽公式
@@ -75,79 +73,33 @@ window.addEventListener('load', function () {
   }
   out.push('images:' + imgs.length + ' loaded:' + loaded + ' broken:' + broken
            + ' nonEmbedded:' + nonEmbedded);
-  // 只统计正文文本节点里的 $（排除探针 script、样式与代码块，避免自计数/误报）
-  var skip = {SCRIPT: 1, STYLE: 1, CODE: 1, PRE: 1};
-  var dollar = 0;
-  var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+  // Count paired math delimiters in prose. An ordinary price has no closing delimiter.
+  var blocks = new Map();
+  var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     var el = walker.currentNode.parentElement;
-    if (el && skip[el.tagName]) continue;
-    dollar += (walker.currentNode.nodeValue.match(/\\$/g) || []).length;
+    if (!el || el.closest('script,style,code,pre,.katex')) continue;
+    var block = el.closest('p,li,td,th,div,section') || document.body;
+    if (!blocks.has(block)) blocks.set(block, []);
+    blocks.get(block).push(walker.currentNode.nodeValue);
+  }
+  var dollar = 0;
+  var math = /(?<!\\)\$\$[\s\S]+?(?<!\\)\$\$|(?<![\\$])\$(?![\s$])(?:\\.|[^$\n])*?(?<![\s\\])\$(?![\d$])/g;
+  for (var parts of blocks.values()) {
+    for (var match of parts.join('').matchAll(math)) dollar += match[0].startsWith('$$') ? 4 : 2;
   }
   out.push('leftoverDollar:' + dollar);
   out.push('katexSpans:' + document.querySelectorAll('.katex').length);
-  document.getElementById('result').textContent = 'RESULT::' + out.join(' ## ');
+  document.getElementById('pdf-review-probe-result').textContent = 'RESULT::' + out.join(' ## ');
 });
 </script>
 """
 
 
-def find_browser(explicit: str = "") -> str:
-    candidates = [
-        explicit,
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        "/usr/bin/microsoft-edge",
-        "/usr/bin/google-chrome",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ]
-    for p in candidates:
-        if p and os.path.exists(p):
-            return p
-    return ""
-
-
-def collect(paths, dirs):
-    out = []
-    for p in paths:
-        if os.path.exists(p):
-            out.append(p)
-        else:
-            print(f"[跳过] 不存在: {p}")
-    for d in dirs:
-        if not os.path.isdir(d):
-            print(f"[跳过] 不是目录: {d}")
-            continue
-        for dirpath, _sub, files in os.walk(d):
-            for f in sorted(files):
-                if f.lower().endswith(".html"):
-                    out.append(os.path.join(dirpath, f))
-    return out
-
-
-def check_one(browser: str, src: str, tmp: str, timeout: int):
-    """返回 (stat_dict, raw_str)；失败返回 (None, 原因)。"""
-    c = open(src, encoding="utf-8").read()
-    style = re.search(r"<style>.*?</style>", c, re.S)
-    body = re.search(r"<body>(.*)</body>", c, re.S)
-    if not style or not body:
-        return None, "NO_STYLE/BODY"
-    html = ('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
-            + style.group(0) + "</head><body>" + body.group(1) + SCRIPT
-            + "</body></html>")
-    open(tmp, "w", encoding="utf-8").write(html)
-    r = subprocess.run([browser, "--headless=new", "--disable-gpu", "--no-sandbox",
-                        "--allow-file-access-from-files", "--virtual-time-budget=8000",
-                        "--window-size=1400,2000", "--dump-dom", tmp],
-                       capture_output=True, text=True, timeout=timeout,
-                       encoding="utf-8", errors="replace")
-    m = re.search(r"RESULT::([^<]+)", r.stdout or "")
-    if not m:
-        return None, "NO_RESULT"
-    raw = m.group(1).strip()
+def check_one(browser, src, timeout):
+    raw, error = run_probe(browser, src, SCRIPT, timeout)
+    if error:
+        return None, error
     stat = {}
     for part in raw.split("##"):
         part = part.strip()
@@ -193,10 +145,9 @@ def main():
         print("错误: 未找到 Edge/Chrome，请用 --edge 指定可执行文件路径")
         sys.exit(1)
 
-    tmp = os.path.join(tempfile.gettempdir(), "check_all_probe.html")
     failed = 0
     for p in files:
-        stat, raw = check_one(browser, p, tmp, args.timeout)
+        stat, raw = check_one(browser, p, args.timeout)
         name = os.path.basename(p)
         if stat is None:
             print(f"{name}: {raw}")

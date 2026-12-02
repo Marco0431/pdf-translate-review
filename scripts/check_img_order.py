@@ -18,6 +18,7 @@ check_img_order.py — 检查 HTML 中"图片出现顺序"与"图注编号顺序
 依赖: 无（Python 标准库）
 """
 import argparse
+from collections import Counter
 import os
 import re
 import sys
@@ -30,6 +31,20 @@ except Exception:
     pass
 
 DEFAULT_CAPTION_RE = r"<strong>图\s*(\d+)"
+
+
+IMG_TAG = re.compile(r"<img\b", re.I)
+IMG_SRC = re.compile(r"""<img\b[^>]*?\ssrc\s*=\s*(["'])(.*?)\1""", re.I | re.S)
+
+
+def figure_counts(body, caption_re):
+    counts = []
+    pos = 0
+    for match in caption_re.finditer(body):
+        count = sum(1 for _ in IMG_TAG.finditer(body, pos, match.start()))
+        counts.append((match.group(1), count))
+        pos = match.end()
+    return counts
 
 
 def main():
@@ -48,43 +63,35 @@ def main():
     c = open(args.html, encoding="utf-8").read()
     body = c[c.find("<body>"):] if "<body>" in c else c
 
-    imgs = re.findall(r"<img\b[^>]*?src=\"([^\"]*)\"", body, re.S)
-    captions = re.findall(args.caption_regex, body)
-
+    try:
+        caption_re = re.compile(args.caption_regex)
+        if not caption_re.groups:
+            ap.error("--caption-regex needs a capture group for the figure number")
+    except re.error as exc:
+        ap.error(str(exc))
+    counts = figure_counts(body, caption_re)
+    captions = [number for number, _ in counts]
+    imgs = [m.group(2) for m in IMG_SRC.finditer(body)]
     print(f"img 总数: {len(imgs)}")
     print(f"图注编号序列: {captions}")
-
     warn = []
-
-    # 每条图注之前出现的图片数
-    pos = 0
-    counts = []
-    for cap in captions:
-        m = re.search(args.caption_regex, body[pos:])
-        if not m:
-            break
-        idx = pos + m.start()
-        n = len(re.findall(r"<img\b", body[pos:idx]))
-        counts.append(f"图{cap}:{n}img")
-        pos = idx + 1
-    print("每条图注前图片数:", counts)
-    for item in counts:
-        if not item.endswith(":1img"):
-            warn.append(f"图注 {item} 前不是恰好 1 张图（可能缺图或多图）")
+    print("每条图注前图片数:", [f"图{number}:{count}img" for number, count in counts])
+    for number, count in counts:
+        if count != 1:
+            warn.append(f"图注 图{number}:{count}img 前不是恰好 1 张图（可能缺图或多图）")
 
     # 编号顺序
     nums = [int(x) for x in captions]
     if nums != sorted(nums):
         warn.append(f"图注编号不是递增顺序: {nums}")
     if len(set(nums)) != len(nums):
-        dup = sorted({n for n in nums if nums.count(n) > 1})
+        dup = sorted(n for n, count in Counter(nums).items() if count > 1)
         warn.append(f"图注编号重复: {dup}")
 
     # 重复图片源（同一张图被引用两次表示两幅不同图）
     seen = {}
     for i, src in enumerate(imgs):
-        key = src if not src.startswith("data:") else src[:120] + f"#{len(src)}"
-        seen.setdefault(key, []).append(i + 1)
+        seen.setdefault(src, []).append(i + 1)
     for key, where in seen.items():
         if len(where) > 1:
             warn.append(f"同一图片源被引用 {len(where)} 次（第 {where} 张）: {key[:60]}")
