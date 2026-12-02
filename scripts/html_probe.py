@@ -41,7 +41,8 @@ class DocumentLocations(HTMLParser):
 
 
 def prepare_document(source_path, script):
-    source = Path(source_path).resolve()
+    # Keep the caller's file URL, including any symlinked document or directory.
+    source = Path(os.path.abspath(source_path))
     document = source.read_text(encoding="utf-8-sig")
     locations = DocumentLocations(document)
     base = urljoin(source.as_uri(), locations.base_href or "")

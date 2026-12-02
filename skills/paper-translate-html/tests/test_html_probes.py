@@ -63,6 +63,25 @@ class HtmlProbeTests(unittest.TestCase):
             self.assertEqual(original, p.read_bytes())
 
     @unittest.skipUnless(find_browser(), "requires Edge or Chrome")
+    def test_relative_attachment_beside_a_symlinked_document(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "paper.html"
+            original.write_text('<body><img src="figure.png"></body>', encoding="utf-8")
+            location = root / "reading copy"
+            location.mkdir()
+            link = location / "paper.html"
+            try:
+                link.symlink_to(original)
+            except OSError as exc:
+                self.skipTest(f"Cannot create a file symlink: {exc}")
+            (location / "figure.png").write_bytes(png(4))
+            self.assertIn(link.as_uri(), prepare_document(link, ""))
+            result = self.check("check_loaded_all.py", link, "--timeout", "45")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("1:1:0", result.stdout)
+
+    @unittest.skipUnless(find_browser(), "requires Edge or Chrome")
     def test_concurrent_browser_checks_prices_math_and_relative_attachments(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
