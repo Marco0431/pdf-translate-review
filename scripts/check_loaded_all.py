@@ -22,9 +22,8 @@ check_loaded_all.py — 批量确认自包含 HTML 里的每张内嵌图片都�
 import argparse
 import os
 import re
-import subprocess
 import sys
-import tempfile
+from html_probe import collect, find_browser, run_probe
 
 # Windows 控制台默认 GBK，强制 UTF-8 输出避免 UnicodeEncodeError
 try:
@@ -34,7 +33,7 @@ except Exception:
     pass
 
 SCRIPT = """
-<div id="result">pending</div>
+<output id="pdf-review-probe-result">pending</output>
 <script>
 window.addEventListener('load', function () {
   var imgs = document.querySelectorAll('img');
@@ -42,61 +41,11 @@ window.addEventListener('load', function () {
   for (var j = 0; j < imgs.length; j++) {
     if (imgs[j].naturalWidth > 0) loaded++; else broken++;
   }
-  document.getElementById('result').textContent =
+  document.getElementById('pdf-review-probe-result').textContent =
     'RESULT::' + imgs.length + ':' + loaded + ':' + broken;
 });
 </script>
 """
-
-
-def find_browser(explicit: str = "") -> str:
-    candidates = [
-        explicit,
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        "/usr/bin/microsoft-edge",
-        "/usr/bin/google-chrome",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    ]
-    for p in candidates:
-        if p and os.path.exists(p):
-            return p
-    return ""
-
-
-def wrap(html_path: str, out_path: str) -> bool:
-    """只保留 <style> 与 <body>，追加检查脚本（不改动原文件）。"""
-    c = open(html_path, encoding="utf-8").read()
-    style = re.search(r"<style>.*?</style>", c, re.S)
-    body = re.search(r"<body>(.*)</body>", c, re.S)
-    if not style or not body:
-        return False
-    html = ('<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">'
-            + style.group(0) + "</head><body>" + body.group(1) + SCRIPT
-            + "</body></html>")
-    open(out_path, "w", encoding="utf-8").write(html)
-    return True
-
-
-def collect(paths, dirs):
-    out = []
-    for p in paths:
-        if os.path.exists(p):
-            out.append(p)
-        else:
-            print(f"[跳过] 不存在: {p}")
-    for d in dirs:
-        if not os.path.isdir(d):
-            print(f"[跳过] 不是目录: {d}")
-            continue
-        for dirpath, _sub, files in os.walk(d):
-            for f in sorted(files):
-                if f.lower().endswith(".html"):
-                    out.append(os.path.join(dirpath, f))
-    return out
 
 
 def main():
@@ -116,24 +65,14 @@ def main():
         print("错误: 未找到 Edge/Chrome，请用 --edge 指定可执行文件路径")
         sys.exit(1)
 
-    tmp = os.path.join(tempfile.gettempdir(), "check_loaded_probe.html")
     bad = 0
     for p in files:
-        if not wrap(p, tmp):
-            print(f"{os.path.basename(p)}: NO_STYLE/BODY")
+        raw, error = run_probe(browser, p, SCRIPT, args.timeout)
+        if error or not re.fullmatch(r"[0-9]+:[0-9]+:[0-9]+", raw):
+            print(f"{os.path.basename(p)}: {error or 'NO_RESULT'}")
             bad += 1
             continue
-        r = subprocess.run([browser, "--headless=new", "--disable-gpu", "--no-sandbox",
-                            "--allow-file-access-from-files", "--virtual-time-budget=8000",
-                            "--dump-dom", tmp],
-                           capture_output=True, text=True, timeout=args.timeout,
-                           encoding="utf-8", errors="replace")
-        m = re.search(r"RESULT::([\d:]+)", r.stdout or "")
-        if not m:
-            print(f"{os.path.basename(p)}: NO_RESULT")
-            bad += 1
-            continue
-        total, loaded, broken = (int(x) for x in m.group(1).split(":"))
+        total, loaded, broken = map(int, raw.split(":"))
         flag = "" if broken == 0 else "  <-- 有破图"
         print(f"{os.path.basename(p)}: imgs:loaded:broken = {total}:{loaded}:{broken}{flag}")
         if broken:
